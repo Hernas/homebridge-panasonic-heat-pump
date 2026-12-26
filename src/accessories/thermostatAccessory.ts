@@ -5,6 +5,9 @@ import { PanasonicHeatPumpHomebridgePlatform } from '../platform';
 import { DeviceContext, DeviceDetails } from '../types';
 import { Accessory } from './accessory';
 
+// Shown in HomeKit for a heating curve offset of 0
+const CURVE_OFFSET_CENTER = 20;
+
 export class ThermostatAccessory extends Accessory<DeviceContext> {
   private service: Service;
   private tankService: Service | undefined;
@@ -82,7 +85,7 @@ export class ThermostatAccessory extends Accessory<DeviceContext> {
   async onComfortModeSet(value) {
     if (value) {
       try {
-        this.panasonicApi.setSpecialStatus(this.accessory.context.device.uniqueId, PanasonicSpecialStatus.Comfort);
+        await this.panasonicApi.setSpecialStatus(this.accessory.context.device.uniqueId, PanasonicSpecialStatus.Comfort);
       } catch (e) {
         this.platform.log.error(
           `Could not set special status[${this.accessory.context.device.uniqueId}][${PanasonicSpecialStatus.Comfort}]: ${e}`,
@@ -91,7 +94,7 @@ export class ThermostatAccessory extends Accessory<DeviceContext> {
       this.ecoModeService?.getCharacteristic(this.platform.Characteristic.On).updateValue(false);
     } else {
       try {
-        this.panasonicApi.setSpecialStatus(this.accessory.context.device.uniqueId, PanasonicSpecialStatus.None);
+        await this.panasonicApi.setSpecialStatus(this.accessory.context.device.uniqueId, PanasonicSpecialStatus.None);
       } catch (e) {
         this.platform.log.error(
           `Could not set special status[${this.accessory.context.device.uniqueId}][${PanasonicSpecialStatus.None}]: ${e}`,
@@ -103,7 +106,7 @@ export class ThermostatAccessory extends Accessory<DeviceContext> {
   async onEcoModeSet(value) {
     if (value) {
       try {
-        this.panasonicApi.setSpecialStatus(this.accessory.context.device.uniqueId, PanasonicSpecialStatus.Eco);
+        await this.panasonicApi.setSpecialStatus(this.accessory.context.device.uniqueId, PanasonicSpecialStatus.Eco);
       } catch (e) {
         this.platform.log.error(
           `Could not set special status[${this.accessory.context.device.uniqueId}][${PanasonicSpecialStatus.Eco}]: ${e}`,
@@ -112,7 +115,7 @@ export class ThermostatAccessory extends Accessory<DeviceContext> {
       this.comfortModeService?.getCharacteristic(this.platform.Characteristic.On).updateValue(false);
     } else {
       try {
-        this.panasonicApi.setSpecialStatus(this.accessory.context.device.uniqueId, PanasonicSpecialStatus.None);
+        await this.panasonicApi.setSpecialStatus(this.accessory.context.device.uniqueId, PanasonicSpecialStatus.None);
       } catch (e) {
         this.platform.log.error(
           `Could not set special status[${this.accessory.context.device.uniqueId}][${PanasonicSpecialStatus.None}]: ${e}`,
@@ -129,10 +132,10 @@ export class ThermostatAccessory extends Accessory<DeviceContext> {
     const {targetTempMin, tempType} = readings;
     const temperatureDelta = this.getTemperatureDelta({targetTempMin});
     const parsedTemp = parseInt(temp as string);
-    const adjustedTemp = parsedTemp + temperatureDelta;
+    const adjustedTemp = parsedTemp - temperatureDelta;
 
     try {
-      this.panasonicApi.setZoneTemp(this.accessory.context.device.uniqueId, adjustedTemp, tempType);
+      await this.panasonicApi.setZoneTemp(this.accessory.context.device.uniqueId, adjustedTemp, tempType);
     } catch (e) {
       this.platform.log.error(
         `Could not set zone temp[${this.accessory.context.device.uniqueId}][${adjustedTemp}][${tempType}]: ${e}`,
@@ -173,45 +176,13 @@ export class ThermostatAccessory extends Accessory<DeviceContext> {
     if(!this.lastDeviceDetails) {
       return;
     }
-    const { tankTargetHeatingCoolingState, isActive, targetHeatingCoolingState } = this.lastDeviceDetails;
-    const isWaterTankOnCurrently = tankTargetHeatingCoolingState !== this.platform.Characteristic.TargetHeatingCoolingState.OFF;
-    const isFloorHeatingOnCurrently = targetHeatingCoolingState !== this.platform.Characteristic.TargetHeatingCoolingState.OFF;
-
-    this.platform.log.debug(`updateHeatPump(${JSON.stringify({ heaterMode, isWaterTankOn })}) 
-    [${JSON.stringify({ isActive, isFloorHeatingOnCurrently, isWaterTankOnCurrently })}]`);
-
-    let heatPumpShouldBeActive = true;
-    if (!this.hasWaterTank) {
-      if (heaterMode === undefined) {
-        this.platform.log.error(`Something unexpected happened for updateHeatPump without waterTank: 
-        ${JSON.stringify({ heaterMode, isWaterTankOn })}`);
-        return;
-      }
-      heatPumpShouldBeActive = heaterMode !== PanasonicTargetOperationMode.Off;
-    } else {
-      if (heaterMode === undefined && isWaterTankOn === undefined) {
-        this.platform.log.error(`Something unexpected happened for updateHeatPump with waterTank: 
-        ${JSON.stringify({ heaterMode, isWaterTankOn })}`);
-        return;
-      }
-      if (heaterMode !== undefined) {
-        heatPumpShouldBeActive = isWaterTankOnCurrently || heaterMode !== PanasonicTargetOperationMode.Off;
-      }
-      if (isWaterTankOn !== undefined) {
-        heatPumpShouldBeActive = isFloorHeatingOnCurrently || isWaterTankOn;
-      }
-    }
-
-    this.platform.log.debug(`heatPumpShouldBeActive: ${heatPumpShouldBeActive}`);
-    this.platform.log.debug(`isActive: ${isActive}`);
+    this.platform.log.debug(`updateHeatPump(${JSON.stringify({ heaterMode, isWaterTankOn })})`);
     try {
       if (heaterMode !== undefined) {
-        this.platform.log.debug(`setOperationMode(${heatPumpShouldBeActive}, ${heaterMode})`);
-        this.panasonicApi.setOperationMode(this.accessory.context.device.uniqueId, heatPumpShouldBeActive, heaterMode);
+        await this.panasonicApi.setOperationMode(this.accessory.context.device.uniqueId, heaterMode);
       }
       if (isWaterTankOn !== undefined) {
-        this.platform.log.debug(`setTankStatus(${heatPumpShouldBeActive}, ${isWaterTankOn})`);
-        this.panasonicApi.setTankStatus(this.accessory.context.device.uniqueId, heatPumpShouldBeActive, isWaterTankOn);
+        await this.panasonicApi.setTankStatus(this.accessory.context.device.uniqueId, isWaterTankOn);
       }
     } catch (e) {
       this.platform.log.error(`Could not set operation mode[${this.accessory.context.device.uniqueId}][${heaterMode}]: ${e}`);
@@ -250,8 +221,9 @@ export class ThermostatAccessory extends Accessory<DeviceContext> {
   }
 
   private getTemperatureDelta({ targetTempMin }: Pick<DeviceDetails, 'targetTempMin'>) {
-    // As heat pumps take -5 up to +5 target temp and HomeKit does not support it, we have to adjust by the min temp
-    return targetTempMin < 0 ? -targetTempMin : 0;
+    // With a heating curve the target is an offset (-5 to +5) instead of a temperature. HomeKit does not support negative
+    // values, so show it around a typical room temperature: 20 is no offset, 21 is +1.
+    return targetTempMin < 0 ? CURVE_OFFSET_CENTER : 0;
   }
 
   private updateTargetTemperaturePropsAndReturnCurrentTemp({ targetTempMin, targetTempMax, targetTempSet, temperatureNow }: DeviceDetails) {
@@ -299,14 +271,20 @@ export class ThermostatAccessory extends Accessory<DeviceContext> {
     this.tankService.setCharacteristic(this.platform.Characteristic.Name, 'Water');
     this.tankService.getCharacteristic(this.platform.Characteristic.TargetTemperature).onSet(async (temp: unknown) => {
       try {
-        this.panasonicApi.setTankTargetHeat(this.accessory.context.device.uniqueId, temp as number);
+        await this.panasonicApi.setTankTargetHeat(this.accessory.context.device.uniqueId, temp as number);
       } catch (e) {
         this.platform.log.error(
           `Could not set tank target heat[${this.accessory.context.device.uniqueId}][${temp}]: ${e}`,
         );
       }
     });
-    this.tankService.getCharacteristic(this.platform.Characteristic.TargetHeatingCoolingState).onSet(async (state: unknown) => {
+    // The tank can only be on or off
+    this.tankService.getCharacteristic(this.platform.Characteristic.TargetHeatingCoolingState).setProps({
+      validValues: [
+        this.platform.Characteristic.TargetHeatingCoolingState.OFF,
+        this.platform.Characteristic.TargetHeatingCoolingState.HEAT,
+      ],
+    }).onSet(async (state: unknown) => {
       if (!this.tankService) {
         return;
       }

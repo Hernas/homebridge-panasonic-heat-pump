@@ -21,7 +21,7 @@
     "watch": "npm run build && npm link && nodemon",
     "build": "rimraf ./dist && tsc",
     "prepublishOnly": "npm run lint && npm run build",
-    "test": "exit 0"
+    "test": "jest"
   },
   "keywords": [
     "homebridge-plugin",

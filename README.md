@@ -10,7 +10,8 @@ Panasonic Heat Pump plugin for [HomeBridge](https://github.com/nfarina/homebridg
 * Supports only a single Heat Pump per Comfort Cloud account
 * Supports **AQUAREA** Heat Pumps only.
 * Plugin implements all modes of floor heating: cooling, heating, auto (If you don't have cooling enabled in service menu, not sure if this will work)
-* In case of water heating, Apple does not allow to hide *cooling* & *auto* mode. When selecting cooling, the plugin sets it to *off* and when selecting *auto*, it switches to *heating*.
+* Water heating can only be turned *off* or set to *heat*.
+* If your heat pump uses a heating curve, it has no target temperature but an offset from -5 to +5. HomeKit cannot show that, so the target temperature is 20° for no offset, 21° for +1, 19° for -1 and so on.
 * In case your water heater does not report current tank temperature, the plugin will show target temperature.
 
 ## Getting started
@@ -27,6 +28,10 @@ Panasonic AQUAREA that has a cloud adapter installed
 3. Share your login to another user setup specifically for HomeBridge.
    For instructions on how to do this, see [Sharing Panasonic heatpump with another account](README.md#Sharing-Panasonic-heatpump-with-another-account) section below.
 
+> **Multi-factor authentication** is not supported, because the plugin cannot ask for the code. Use an account without it.
+
+When Panasonic updates its terms, open the *Comfort Cloud* app with the account used by the plugin and accept them. Until then all requests fail.
+
 ### Sample configuration
 ```
 {
@@ -35,6 +40,8 @@ Panasonic AQUAREA that has a cloud adapter installed
   "password": "<YOUR_PASSWORD_HERE>"
 }
 ```
+
+The optional `refreshTime` sets how often the status is loaded, in seconds (default: 60). Panasonic may block clients that send too many requests, so avoid low values.
 
 ### Sharing Panasonic heatpump with another account
 Panasonic really needs to improve this experience, nonetheless, here it is:

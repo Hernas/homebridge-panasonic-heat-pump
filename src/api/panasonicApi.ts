@@ -1,466 +1,316 @@
 import axios from 'axios';
 import { Logger } from 'homebridge';
-import { decode } from 'html-entities';
-import qs, { unescape } from 'querystring';
+import {
+  DeviceStatus, hasWaterTank, isCoolModeEnabled, isDeviceActive, PanasonicSpecialStatus, PanasonicTargetOperationMode, ZoneStatus,
+} from './deviceStatus';
+import { PanasonicError, RequestBlockedError, TokenRejectedError } from './errors';
+import { AGREEMENT_MESSAGE, BASE_PATH_ACC, PanasonicAuth, REQUEST_TIMEOUT } from './panasonicAuth';
 
-const clientId = 'vf2i6hW5hA2BB2BQGfTHXM4YFyW4I06K';
-export enum PanasonicSpecialStatus {
-  None = 0,
-  Eco = 1,
-  Comfort = 2
-}
+export { PanasonicSpecialStatus, PanasonicTargetOperationMode };
 
-export enum PanasonicTargetOperationMode {
-  Off = 0,
-  Heating = 2,
-  Cooling = 3,
-  Auto = 8
-}
+const DEVICE_TYPE_HEAT_PUMP = '2';
+// HomeKit shows a single zone, commands go to this one
+const ZONE_ID = 1;
+
+// Panasonic can reject a token it has only just issued, for a few seconds
+const FRESH_TOKEN_MAX_AGE = 30 * 1000;
+const FRESH_TOKEN_RETRY_DELAYS = [1000, 2000, 4000, 8000];
+
+const BLOCK_BACKOFF_INITIAL = 60 * 1000;
+const BLOCK_BACKOFF_MAX = 30 * 60 * 1000;
+
 export async function wait(time: number) {
   return new Promise(resolve => setTimeout(resolve, time));
 }
 
+/** Panasonic also reports failures with status 200, so the body has to be checked as well. */
+function checkResponse(status: number, data: any) {
+  const messages: any[] = Array.isArray(data?.message) ? data.message : [data?.message];
+  const text = messages
+    .map(message => typeof message === 'string' ? message : message?.errorMessage)
+    .filter(message => !!message)
+    .join(', ');
+  if (/Token expires|Missing Authentication Token/i.test(text)) {
+    throw new TokenRejectedError(text, 401);
+  }
+  if (String(data?.code) === '4103') {
+    throw new PanasonicError(AGREEMENT_MESSAGE);
+  }
+  if (status === 401 || status === 403) {
+    throw new TokenRejectedError(`Request rejected with status ${status}`, status);
+  }
+  if (status === 429) {
+    throw new RequestBlockedError('Too many requests (status 429)');
+  }
+  if (status < 200 || status >= 300 || text || data?.errorCode > 0) {
+    const code = data?.code ?? data?.errorCode;
+    throw new PanasonicError(`Request failed with status ${status}${code ? `, code ${code}` : ''}${text ? `: ${text}` : ''}`);
+  }
+}
+
+function shift(value: ZoneStatus['heatSet'], offset: ZoneStatus['heatSet'], min: ZoneStatus['heatSet'], max: ZoneStatus['heatSet']) {
+  if (typeof value !== 'number' || typeof offset !== 'number') {
+    return value;
+  }
+  return Math.max(min ?? -Infinity, Math.min(max ?? Infinity, value + offset));
+}
+
+function negate(value: ZoneStatus['heatSet']) {
+  return typeof value === 'number' ? -value : value;
+}
+
+/** The setpoints include the offset of the active preset: take out the old one, then add the new one. */
+function applyPreset(zone: ZoneStatus, from: PanasonicSpecialStatus, to: PanasonicSpecialStatus) {
+  const offsets = (preset: PanasonicSpecialStatus) => {
+    switch (preset) {
+      case PanasonicSpecialStatus.Eco:
+        return { heat: zone.ecoHeat, cool: zone.ecoCool };
+      case PanasonicSpecialStatus.Comfort:
+        return { heat: zone.comfortHeat, cool: zone.comfortCool };
+      default:
+        return { heat: undefined, cool: undefined };
+    }
+  };
+  const base = {
+    heat: shift(zone.heatSet, negate(offsets(from).heat), zone.heatMin, zone.heatMax),
+    cool: shift(zone.coolSet, negate(offsets(from).cool), zone.coolMin, zone.coolMax),
+  };
+  return {
+    heatSet: shift(base.heat, offsets(to).heat, zone.heatMin, zone.heatMax),
+    coolSet: shift(base.cool, offsets(to).cool, zone.coolMin, zone.coolMax),
+  };
+}
+
+function setpoints({ heatSet, coolSet }: Pick<ZoneStatus, 'heatSet' | 'coolSet'>) {
+  return {
+    ...(typeof heatSet === 'number' ? { heatSet } : {}),
+    ...(typeof coolSet === 'number' ? { coolSet } : {}),
+  };
+}
+
 export class PanasonicApi {
-  private username;
-  private password;
-  private accessToken?: string;
-  private log?: Logger;
+  private readonly auth: PanasonicAuth;
+  private readonly statuses: Record<string, DeviceStatus> = {};
+  private commands: Promise<unknown> = Promise.resolve();
+  private blocks = 0;
+  private blockedUntil = 0;
 
-  constructor(username: string, password: string, log?: Logger) {
-    this.username = username;
-    this.password = password;
-    this.log = log;
+  constructor(username: string, password: string, private readonly log?: Logger) {
+    this.auth = new PanasonicAuth(username, password, log);
   }
 
-  private async ensureAuthenticated(force = false, retries = 0) {
-    if (this.accessToken && !force) {
-      return;
+  async loadDevice() {
+    const groups = await this.request('GET', '/device/group');
+    const device = (groups?.groupList ?? [])
+      .reduce((all, group) => all.concat(group.deviceList?.length ? group.deviceList : group.deviceIdList ?? []), [])
+      .find(candidate => String(candidate?.deviceType) === DEVICE_TYPE_HEAT_PUMP);
+    if (!device) {
+      throw new PanasonicError('No Aquarea heat pump found in this Panasonic account');
     }
-
-    const response = await axios({
-      'method': 'POST',
-      'url': 'https://aquarea-smart.panasonic.com/remote/v1/api/auth/login',
-      'headers': {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'Referer': 'https://aquarea-smart.panasonic.com/',
-        'popup-screen-id': '1001',
-        'Registration-Id': '',
-      },
-      'data': null,
-      validateStatus: () => true,
-    });
-
-    const auth0State = response.headers['set-cookie']?.map(cookie => cookie?.match(/com.auth0.state=(.+?);/i)?.[1]).filter(c => !!c)[0] ?? undefined;
-    const response1 = await axios({
-      'method': 'GET',
-      'url': `https://authglb.digital.panasonic.com/authorize?${qs.stringify({
-        'audience': `https://digital.panasonic.com/${clientId}/api/v1/`,
-        'client_id': clientId,
-        'redirect_uri': 'https://aquarea-smart.panasonic.com/authorizationCallback',
-        'response_type': 'code',
-        'scope': 'openid offline_access',
-        'state': auth0State,
-      })}`,
-      'headers': {
-        'Referer': 'https://aquarea-smart.panasonic.com/',
-      },
-      maxRedirects: 0,
-      validateStatus: () => true,
-    });
-    let auth0Compat = response1.headers['set-cookie']?.map(cookie => cookie?.match(/auth0_compat=(.+?);/i)?.[1]).filter(c => !!c)[0] ?? undefined;
-    let auth0 = response1.headers['set-cookie']?.map(cookie => cookie?.match(/auth0=(.+?);/i)?.[1]).filter(c => !!c)[0] ?? undefined;
-    const did = response1.headers['set-cookie']?.map(cookie => cookie?.match(/did=(.+?);/i)?.[1]).filter(c => !!c)[0] ?? undefined;
-    const didCompat = response1.headers['set-cookie']?.map(cookie => cookie?.match(/did_compat=(.+?);/i)?.[1]).filter(c => !!c)[0] ?? undefined;
-
-    const location = response1.headers['location'];
-    const state = new URL(`https://authglb.digital.panasonic.com${location}`).searchParams.get('state');
-    const response2 = await axios({
-      'method': 'GET',
-      'url': `https://authglb.digital.panasonic.com${location}`,
-      'headers': {
-        'Referer': 'https://aquarea-smart.panasonic.com/',
-        'Cookie': `auth0=${auth0}; auth0_compat=${auth0Compat}; did=${did}; did_compat=${didCompat};`,
-      },
-      maxRedirects: 0,
-      validateStatus: () => true,
-    });
-    if(response2.status !== 200) {
-      throw new Error(`Wrong response on location redirect: ${response2.status}`);
-    }
-    const csrf = response2.headers['set-cookie']?.map(cookie => cookie?.match(/_csrf=(.+?);/i)?.[1]).filter(c => !!c)[0] ?? undefined;
-
-    const response3 = await axios({
-      'method': 'POST',
-      'url': 'https://authglb.digital.panasonic.com/usernamepassword/login',
-      'headers': {
-        'Auth0-Client': 'eyJuYW1lIjoiYXV0aDAuanMtdWxwIiwidmVyc2lvbiI6IjkuMjMuMiJ9',
-        'Content-Type': 'application/json; charset=UTF-8',
-        'Referer': `https://authglb.digital.panasonic.com/login?${qs.stringify({
-          'audience': `https://digital.panasonic.com/${clientId}/api/v1/`,
-          'client': clientId,
-          'protocol': 'oauth2',
-          'redirect_uri': 'https://aquarea-smart.panasonic.com/authorizationCallback',
-          'response_type': 'code',
-          'scope': 'openid offline_access',
-          'state': state,
-        })}`,
-        'Cookie': `_csrf=${csrf}; auth0=${auth0}; auth0_compat=${auth0Compat}; did=${did}; did_compat=${didCompat};`,
-      },
-      data: {
-        'client_id':clientId,
-        'redirect_uri':'https://aquarea-smart.panasonic.com/authorizationCallback?lang=en',
-        'tenant':'pdpauthglb-a1',
-        'response_type':'code',
-        'scope':'openid offline_access',
-        'audience':`https://digital.panasonic.com/${clientId}/api/v1/`,
-        '_csrf':csrf,
-        'state':state,
-        '_intstate':'deprecated',
-        'username':this.username,
-        'password':this.password,
-        'lang':'en',
-        'connection':'PanasonicID-Authentication',
-      },
-      maxRedirects: 0,
-      validateStatus: () => true,
-    });
-
-    if(response3.status !== 200) {
-      throw new Error(`Wrong response for usernamepassword/login: ${response3.status}. Most probably wrong credentials.`);
-    }
-    const actionUrl = response3.data.match(/action="(.+?)"/i)?.[1];
-    const inputs = response3.data.match(/<input([^\0]+?)>/ig) ?? [];
-    const formData:Record<string, string> = {};
-    inputs.forEach(input => {
-      const name = input.match(/name="(.+?)"/i)?.[1];
-      const value = input.match(/value="(.+?)"/i)?.[1];
-      if(name && value) {
-        formData[name] = decode(value);
-      }
-    });
-
-    const response4 = await axios({
-      'method': 'POST',
-      'url': actionUrl,
-      'headers': {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'Referer': `https://authglb.digital.panasonic.com/login?${qs.stringify({
-          'audience': `https://digital.panasonic.com/${clientId}/api/v1/`,
-          'client': clientId,
-          'protocol': 'oauth2',
-          'redirect_uri': 'https://aquarea-smart.panasonic.com/authorizationCallback',
-          'response_type': 'code',
-          'scope': 'openid offline_access',
-          'state': state,
-        })}`,
-        'Cookie': `_csrf=${csrf}; auth0=${auth0}; auth0_compat=${auth0Compat}; did=${did}; did_compat=${didCompat};`,
-      },
-      data: qs.stringify(formData),
-      maxRedirects: 0,
-      validateStatus: () => true,
-    });
-
-    const location1 = response4.headers['location'];
-
-    const response5 = await axios({
-      'method': 'GET',
-      'url': `https://authglb.digital.panasonic.com${location1}`,
-      'headers': {
-        'Cookie': `_csrf=${csrf}; auth0=${auth0}; auth0_compat=${auth0Compat}; did=${did}; did_compat=${didCompat};`,
-      },
-      maxRedirects: 0,
-      validateStatus: () => true,
-    });
-    auth0Compat = response5.headers['set-cookie']?.map(cookie => cookie?.match(/auth0_compat=(.+?);/i)?.[1]).filter(c => !!c)[0] ?? undefined;
-    auth0 = response5.headers['set-cookie']?.map(cookie => cookie?.match(/auth0=(.+?);/i)?.[1]).filter(c => !!c)[0] ?? undefined;
-
-    const location2 = response5.headers['location'];
-
-    const response6 = await axios({
-      'method': 'GET',
-      'url': location2,
-      'headers': {
-        'Cookie': `_csrf=${csrf}; auth0=${auth0}; auth0_compat=${auth0Compat}; did=${did}; did_compat=${didCompat};`,
-      },
-      maxRedirects: 0,
-      validateStatus: () => true,
-    });
-    this.accessToken = response6.headers['set-cookie']?.map(cookie => cookie?.match(/accessToken=(.+?);/i)?.[1]).filter(c => !!c)[0] ?? undefined;
-
-    if (!this.accessToken) {
-      this.log?.error(`Could not authenticate to Aquarea Smart Panasonic. Headers: ${JSON.stringify(response.headers)}`);
-      if (retries > 5) {
-        throw new Error('Could not authenticate');
-      }
-      await wait(1000);
-      return this.ensureAuthenticated(force, retries + 1);
-    }
-    this.log?.info('Authenticated to Aquarea Smart Panasonic');
-
+    const status = await this.loadDeviceDetails(device.deviceGuid);
+    return {
+      deviceId: device.deviceGuid as string,
+      deviceName: (device.deviceName ?? 'Heat Pump') as string,
+      isCoolModeEnabled: isCoolModeEnabled(status),
+      hasWaterTank: hasWaterTank(status),
+    };
   }
 
-  async loadDevice(retried = false) {
-    await this.ensureAuthenticated();
-
-    const response = await axios({
-      'method': 'POST',
-      'url': 'https://aquarea-smart.panasonic.com/remote/a2wStatusDisplay',
-      'headers': {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Cookie': `accessToken=${this.accessToken};`,
-        'Origin': 'https://aquarea-smart.panasonic.com',
-      },
-      'data': 'Registration-ID',
-      validateStatus: () => true,
-    });
-    if (response.data.includes('staticErrorMessage_XXXX_0998')) {
-      if (retried) {
-        throw new Error('Cannot authenticate');
+  async loadDeviceDetails(deviceId: string): Promise<DeviceStatus> {
+    let data;
+    try {
+      data = await this.loadStatus(deviceId, true);
+    } catch (e) {
+      // Without an answer from the heat pump itself, use what the cloud knows. That is no help if we are not let in.
+      if (!(e instanceof PanasonicError) || e instanceof TokenRejectedError || e instanceof RequestBlockedError
+        || e.message === AGREEMENT_MESSAGE) {
+        throw e;
       }
-      await wait(1000);
-      await this.ensureAuthenticated(true);
-      return this.loadDevice(true);
+      this.log?.debug(`Could not load the live status, using the cached one: ${e}`);
+      data = await this.loadStatus(deviceId, false);
     }
-    const selectedDeviceId = response.data.match(/var selectedDeviceId = '(.+?)';/i)[1];
-    const selectedDeviceName = response.data.match(/var selectedDeviceName = '(.+?)';/i)[1];
-    const deviceConf = response.data.match(/var deviceConf = eval\('\((.+?)\)'\);/i)[1].replaceAll('\\"', '"');
-    return { selectedDeviceId, selectedDeviceName, deviceConf: JSON.parse(deviceConf) };
+    this.statuses[deviceId] = data;
+    return data;
   }
 
-  async loadDeviceDetails(deviceId: string, retried = false) {
-    await this.ensureAuthenticated();
-
-    const response = await axios({
-      'method': 'GET',
-      'url': `https://aquarea-smart.panasonic.com/remote/v1/api/devices/${deviceId}?var.deviceDirect=1`,
-      'headers': {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Cookie': `accessToken=${this.accessToken};`,
-        'Origin': 'https://aquarea-smart.panasonic.com',
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 '
-          + '(KHTML, like Gecko) Version/16.3 Safari/605.1.15',
-      },
-      validateStatus: () => true,
+  private async loadStatus(deviceId: string, live: boolean): Promise<DeviceStatus> {
+    const data = await this.request('POST', '/remote/v1/app/common/transfer', {
+      apiName: `/remote/v1/api/devices?gwid=${deviceId}&deviceDirect=${live ? 1 : 0}`,
+      requestMethod: 'GET',
     });
-    if (response.data.errorCode > 0 || !response.data.status || !response.data.status[0]) {
-      if (retried) {
-        if (response.data.message && response.data.message.length > 0) {
-          const joinedMessages = response.data.message.map(({ errorMessage }) => errorMessage).join('\n');
-          throw new Error(joinedMessages);
+    if (!data?.status?.zoneStatus?.length) {
+      throw new PanasonicError('Device status is missing in the response');
+    }
+    return data.status;
+  }
+
+  async setSpecialStatus(deviceId: string, specialStatus: PanasonicSpecialStatus) {
+    await this.command(deviceId, status => {
+      const current = status.specialStatus ?? PanasonicSpecialStatus.None;
+      if (current === specialStatus) {
+        return undefined;
+      }
+      return {
+        specialStatus,
+        zoneStatus: status.zoneStatus.map(zone => ({
+          zoneId: zone.zoneId,
+          ...setpoints(applyPreset(zone, current, specialStatus)),
+        })),
+      };
+    });
+  }
+
+  async setTankTargetHeat(deviceId: string, temperature: number) {
+    await this.command(deviceId, () => ({ tankStatus: { heatSet: temperature } }));
+  }
+
+  async setZoneTemp(deviceId: string, temperature: number, type: 'cool' | 'heat') {
+    await this.command(deviceId, () => ({ zoneStatus: [{ zoneId: ZONE_ID, [`${type}Set`]: temperature }] }));
+  }
+
+  async setOperationMode(deviceId: string, mode: PanasonicTargetOperationMode) {
+    await this.command(deviceId, status => {
+      const zoneStatus = status.zoneStatus.map(zone => ({
+        zoneId: zone.zoneId,
+        operationStatus: zone.zoneId === ZONE_ID ? Number(mode !== PanasonicTargetOperationMode.Off) : zone.operationStatus,
+        ...setpoints(zone),
+      }));
+      const tankStatus = { operationStatus: status.tankStatus?.operationStatus ?? 0 };
+      const isActive = tankStatus.operationStatus === 1 || zoneStatus.some(zone => zone.operationStatus === 1);
+      return {
+        // The mode is device-wide: while something else stays on, keep the current one instead of sending "off"
+        operationMode: mode === PanasonicTargetOperationMode.Off && isActive ? this.currentMode(status) : mode,
+        operationStatus: isActive ? 1 : 0,
+        zoneStatus,
+        tankStatus,
+      };
+    });
+  }
+
+  async setTankStatus(deviceId: string, isOn: boolean) {
+    await this.command(deviceId, status => ({
+      zoneStatus: status.zoneStatus.map(({ zoneId, operationStatus }) => ({ zoneId, operationStatus })),
+      tankStatus: { operationStatus: isOn ? 1 : 0 },
+    }));
+  }
+
+  private currentMode({ operationMode }: DeviceStatus) {
+    switch (operationMode) {
+      case 1:
+        return PanasonicTargetOperationMode.Heating;
+      case 2:
+        return PanasonicTargetOperationMode.Cooling;
+      case 3:
+      case 4:
+        return PanasonicTargetOperationMode.Auto;
+      default:
+        return PanasonicTargetOperationMode.Off;
+    }
+  }
+
+  /**
+   * Commands contain the state of the other zones and the tank, so they run one at a time, each based on the state the
+   * previous one left behind.
+   */
+  private command(deviceId: string, build: (status: DeviceStatus) => Record<string, any> | undefined): Promise<void> {
+    const run = async () => {
+      const body = build(this.statuses[deviceId] ?? await this.loadDeviceDetails(deviceId));
+      if (!body) {
+        return;
+      }
+      await this.request('POST', '/remote/v1/app/common/transfer', {
+        apiName: '/remote/v1/api/devices',
+        requestMethod: 'POST',
+        bodyParam: { gwid: deviceId, ...body },
+      });
+      this.remember(deviceId, body);
+    };
+    const result = this.commands.then(run);
+    this.commands = result.catch(() => undefined);
+    return result;
+  }
+
+  private remember(deviceId: string, body: Record<string, any>) {
+    const status = this.statuses[deviceId];
+    const updated: DeviceStatus = {
+      ...status,
+      zoneStatus: status.zoneStatus.map(zone => ({
+        ...zone,
+        ...body.zoneStatus?.find(({ zoneId }) => zoneId === zone.zoneId),
+      })),
+      tankStatus: status.tankStatus ? { ...status.tankStatus, ...body.tankStatus } : status.tankStatus,
+      specialStatus: body.specialStatus ?? status.specialStatus,
+    };
+    const mode = {
+      [PanasonicTargetOperationMode.Heating]: 1,
+      [PanasonicTargetOperationMode.Cooling]: 2,
+      [PanasonicTargetOperationMode.Auto]: 3,
+    }[body.operationMode];
+    if (mode !== undefined && body.operationMode !== this.currentMode(status)) {
+      updated.operationMode = mode;
+    }
+    if (typeof status.operationStatus === 'number') {
+      updated.operationStatus = isDeviceActive({ ...updated, operationStatus: undefined }) ? 1 : 0;
+    }
+    this.statuses[deviceId] = updated;
+  }
+
+  /** Send a request, dealing with an expired token and with Panasonic blocking us. */
+  private async request(method: 'GET' | 'POST', path: string, body?: unknown): Promise<any> {
+    const delays = [...FRESH_TOKEN_RETRY_DELAYS];
+    let loggedInAgain = false;
+    for (;;) {
+      if (Date.now() < this.blockedUntil) {
+        throw new RequestBlockedError(
+          `Panasonic refused the last request, waiting until ${new Date(this.blockedUntil).toLocaleTimeString()}`);
+      }
+      const headers = await this.auth.getHeaders();
+      const token = this.auth.token;
+      try {
+        const response = await axios({
+          method,
+          url: `${BASE_PATH_ACC}${path}`,
+          headers,
+          data: body,
+          timeout: REQUEST_TIMEOUT,
+          validateStatus: () => true,
+        });
+        checkResponse(response.status, response.data);
+        this.blocks = 0;
+        return response.data;
+      } catch (e) {
+        if (e instanceof RequestBlockedError) {
+          this.block();
+          throw e;
         }
-        throw new Error(`Cannot load device details: ${JSON.stringify(response.data)}`);
+        if (!(e instanceof TokenRejectedError)) {
+          // axios errors carry the request including the token, so only pass on the message
+          throw e instanceof PanasonicError ? e : new PanasonicError((e as Error).message);
+        }
+        if (this.auth.tokenAge < FRESH_TOKEN_MAX_AGE) {
+          const delay = e.httpStatus === 403 ? undefined : delays.shift();
+          if (delay === undefined) {
+            // A new token does not help, neither does another login
+            this.block();
+            throw e;
+          }
+          await wait(delay);
+          continue;
+        }
+        if (loggedInAgain) {
+          this.block();
+          throw e;
+        }
+        loggedInAgain = true;
+        this.auth.invalidate(token);
       }
-      await wait(1000);
-      await this.ensureAuthenticated(true);
-      return this.loadDeviceDetails(deviceId, true);
-    }
-    return response.data.status[0];
-  }
-
-  async setSpecialStatus(deviceId: string, status: PanasonicSpecialStatus, retried = false) {
-    await this.ensureAuthenticated();
-    const response = await axios({
-      'method': 'POST',
-      'url': `https://aquarea-smart.panasonic.com/remote/v1/api/devices/${deviceId}`,
-      'headers': {
-        'Content-Type': 'application/json',
-        'Cookie': `accessToken=${this.accessToken}; selectedDeviceId=${deviceId};`,
-        'Origin': 'https://aquarea-smart.panasonic.com',
-        'Referer': 'https://aquarea-smart.panasonic.com/remote/a2wStatusDisplay',
-      },
-      'data': JSON.stringify(
-        {
-          'status': [
-            {
-              'deviceGuid': deviceId,
-              'specialStatus': status,
-
-            }],
-        }),
-      validateStatus: () => true,
-    });
-    if (response.data.errorCode > 0) {
-      if (retried) {
-        throw new Error('Cannot authenticate');
-      }
-      await this.ensureAuthenticated(true);
-      return this.setSpecialStatus(deviceId, status, true);
-    }
-    if (response.data.errorCode !== 0) {
-      throw new Error(`Could not update special status: ${JSON.stringify(response.data)}`);
     }
   }
 
-  async setTankTargetHeat(deviceId: string, temperature: number, retried = false) {
-    await this.ensureAuthenticated();
-    const response = await axios({
-      'method': 'POST',
-      'url': `https://aquarea-smart.panasonic.com/remote/v1/api/devices/${deviceId}`,
-      'headers': {
-        'Content-Type': 'application/json',
-        'Cookie': `accessToken=${this.accessToken}; selectedDeviceId=${deviceId};`,
-        'Origin': 'https://aquarea-smart.panasonic.com',
-        'Referer': 'https://aquarea-smart.panasonic.com/remote/a2wStatusDisplay',
-      },
-      'data': JSON.stringify(
-        {
-          'status': [
-            {
-              'deviceGuid': deviceId,
-              'tankStatus': [{ 'heatSet': temperature }],
-            },
-          ],
-        }),
-      validateStatus: () => true,
-    });
-    if (response.status === 403) {
-      if (retried) {
-        throw new Error('Cannot authenticate');
-      }
-      await this.ensureAuthenticated(true);
-      return this.setTankTargetHeat(deviceId, temperature, true);
-    }
-    if (response.data.errorCode !== 0) {
-      throw new Error(`Could not update tank target heat: ${JSON.stringify(response.data)}`);
-    }
-  }
-
-  async setOperationMode(deviceId: string, operationStatus: boolean, operationMode: PanasonicTargetOperationMode, retried = false) {
-    await this.ensureAuthenticated();
-    const response = await axios({
-      'method': 'POST',
-      'url': `https://aquarea-smart.panasonic.com/remote/v1/api/devices/${deviceId}`,
-      'headers': {
-        'Content-Type': 'application/json',
-        'Cookie': `accessToken=${this.accessToken}; selectedDeviceId=${deviceId};`,
-        'Origin': 'https://aquarea-smart.panasonic.com',
-        'Referer': 'https://aquarea-smart.panasonic.com/remote/a2wStatusDisplay',
-      },
-      'data': JSON.stringify(
-        {
-          'status': [
-            {
-              'deviceGuid': deviceId,
-              'operationStatus': operationStatus ? 1 : 0,
-              'operationMode': operationMode,
-              'zoneStatus': [{ zoneId: 1, 'operationStatus': operationMode === PanasonicTargetOperationMode.Off ? 0 : 1 }],
-            },
-          ],
-        }),
-      validateStatus: () => true,
-    });
-    if (response.status === 403) {
-      if (retried) {
-        throw new Error('Cannot authenticate');
-      }
-      await this.ensureAuthenticated(true);
-      return this.setOperationMode(deviceId, operationStatus, operationMode, true);
-    }
-    if (response.data.errorCode !== 0) {
-      throw new Error(`Could not update operation mode: ${JSON.stringify(response.data)}`);
-    }
-  }
-
-  async setZoneTemp(deviceId: string, temp: number, type: 'cool' | 'heat' | 'eco' | 'comfort', retried = false) {
-    await this.ensureAuthenticated();
-    const response = await axios({
-      'method': 'POST',
-      'url': `https://aquarea-smart.panasonic.com/remote/v1/api/devices/${deviceId}`,
-      'headers': {
-        'Content-Type': 'application/json',
-        'Cookie': `accessToken=${this.accessToken}; selectedDeviceId=${deviceId};`,
-        'Origin': 'https://aquarea-smart.panasonic.com',
-        'Referer': 'https://aquarea-smart.panasonic.com/remote/a2wStatusDisplay',
-      },
-      'data': JSON.stringify(
-        {
-          'status': [
-            {
-              'deviceGuid': deviceId,
-              'zoneStatus': [{ zoneId: 1, [`${type}Set`]: temp }],
-            },
-          ],
-        }),
-      validateStatus: () => true,
-    });
-    if (response.status === 403) {
-      if (retried) {
-        throw new Error('Cannot authenticate');
-      }
-      await this.ensureAuthenticated(true);
-      return this.setZoneTemp(deviceId, temp, type, true);
-    }
-    if (response.data.errorCode !== 0) {
-      throw new Error(`Could not update zone temp: ${JSON.stringify(response.data)}`);
-    }
-  }
-
-  async setOperationStatus(deviceId: string, isOn: boolean, retried = false) {
-    await this.ensureAuthenticated();
-    const response = await axios({
-      'method': 'POST',
-      'url': `https://aquarea-smart.panasonic.com/remote/v1/api/devices/${deviceId}`,
-      'headers': {
-        'Content-Type': 'application/json',
-        'Cookie': `accessToken=${this.accessToken}; selectedDeviceId=${deviceId};`,
-        'Origin': 'https://aquarea-smart.panasonic.com',
-        'Referer': 'https://aquarea-smart.panasonic.com/remote/a2wStatusDisplay',
-      },
-      'data': JSON.stringify(
-        {
-          'status': [
-            {
-              'deviceGuid': deviceId,
-              'operationStatus': isOn ? 1 : 0,
-            },
-          ],
-        }),
-      validateStatus: () => true,
-    });
-    if (response.status === 403) {
-      if (retried) {
-        throw new Error('Cannot authenticate');
-      }
-      await this.ensureAuthenticated(true);
-      return this.setOperationStatus(deviceId, isOn, true);
-    }
-    if (response.data.errorCode !== 0) {
-      throw new Error(`Could not update operation status: ${JSON.stringify(response.data)}`);
-    }
-  }
-
-  async setTankStatus(deviceId: string, operationStatus: boolean, isOn: boolean, retried = false) {
-    await this.ensureAuthenticated();
-    const response = await axios({
-      'method': 'POST',
-      'url': `https://aquarea-smart.panasonic.com/remote/v1/api/devices/${deviceId}`,
-      'headers': {
-        'Content-Type': 'application/json',
-        'Cookie': `accessToken=${this.accessToken}; selectedDeviceId=${deviceId};`,
-        'Origin': 'https://aquarea-smart.panasonic.com',
-        'Referer': 'https://aquarea-smart.panasonic.com/remote/a2wStatusDisplay',
-      },
-      'data': JSON.stringify(
-        {
-          'status': [
-            {
-              'deviceGuid': deviceId,
-              'operationStatus': operationStatus ? 1 : 0,
-              'tankStatus': [{ 'operationStatus': isOn ? 1 : 0 }],
-            },
-          ],
-        }),
-      validateStatus: () => true,
-    });
-    if (response.status === 403) {
-      if (retried) {
-        throw new Error('Cannot authenticate');
-      }
-      await this.ensureAuthenticated(true);
-      return this.setTankStatus(deviceId, operationStatus, isOn, true);
-    }
-    if (response.data.errorCode !== 0) {
-      throw new Error(`Could not update tank status: ${JSON.stringify(response.data)}`);
-    }
+  private block() {
+    const backoff = Math.min(BLOCK_BACKOFF_INITIAL * 2 ** this.blocks, BLOCK_BACKOFF_MAX);
+    this.blocks++;
+    this.blockedUntil = Date.now() + backoff;
+    this.log?.warn(`Panasonic refused the request, not trying again for ${Math.round(backoff / 60000)} minute(s)`);
   }
 }

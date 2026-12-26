@@ -114,14 +114,14 @@ export class PanasonicHeatPumpHomebridgePlatform implements DynamicPlatformPlugi
     }
     this.log.debug('Fetching devices');
     try {
-      const { selectedDeviceId, selectedDeviceName, deviceConf } = await this.panasonicApi.loadDevice();
-      this.log.debug(`Device conf: ${JSON.stringify(deviceConf, undefined, 4)}`);
+      const device = await this.panasonicApi.loadDevice();
+      this.log.debug(`Device: ${JSON.stringify(device, undefined, 4)}`);
       return [
         {
-          uniqueId: selectedDeviceId,
-          displayName: selectedDeviceName,
-          isCoolModeEnabled: deviceConf.configration[0].zoneInfo[0].coolMode === 'enable',
-          hasWaterTank: deviceConf.configration[0].tankInfo[0].tank === 'Yes',
+          uniqueId: device.deviceId,
+          displayName: device.deviceName,
+          isCoolModeEnabled: device.isCoolModeEnabled,
+          hasWaterTank: device.hasWaterTank,
         },
       ];
     } catch (e) {
@@ -135,7 +135,7 @@ export class PanasonicHeatPumpHomebridgePlatform implements DynamicPlatformPlugi
     if(currentTimeout) {
       clearTimeout(currentTimeout);
     }
-    const timeout = (this.config.refreshTime ?? 5) * 1000;
+    const timeout = (this.config.refreshTime ?? 60) * 1000;
     this.timeoutIds[deviceId] = setTimeout(() => {
       this.updateReadings(deviceId);
     }, timeout);
