@@ -38,10 +38,11 @@
         "default": false
       },
       "refreshTime": {
-        "title": "Refresh time",
+        "title": "Refresh time (seconds)",
+        "description": "Panasonic may block clients that send too many requests, so avoid low values.",
         "type": "integer",
         "minimum": 5,
-        "default": 5
+        "default": 60
       }
     }
   }

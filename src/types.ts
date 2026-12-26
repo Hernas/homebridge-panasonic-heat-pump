@@ -37,5 +37,5 @@ export type DeviceDetails = {
     targetTempSet: number;
     targetTempMin: number;
     targetTempMax: number;
-    tempType: 'heat' | 'cool' | 'eco' | 'comfort';
+    tempType: 'heat' | 'cool';
 };

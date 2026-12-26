@@ -1,13 +1,15 @@
 import { Characteristic } from 'homebridge';
+import { DeviceStatus, isDeviceActive, PanasonicSpecialStatus } from '../api/deviceStatus';
+import { DeviceDetails } from '../types';
 
-export function parsePanasonicDetails(details: any, characteristic: typeof Characteristic) {
+export function parsePanasonicDetails(details: DeviceStatus, characteristic: typeof Characteristic): DeviceDetails {
 
-  const operationalZone = details.zoneStatus.find(z => z.temparatureNow !== null);
-  const temperatureNow = operationalZone?.temparatureNow;
+  const operationalZone = details.zoneStatus.find(z => typeof z.temperatureNow === 'number') ?? details.zoneStatus[0];
+  const temperatureNow = operationalZone.temperatureNow as number;
 
-  const isActive = details.operationStatus === 1;
+  const isActive = isDeviceActive(details);
   const direction = details.direction;
-  const isWholeHeaterOff = details.operationStatus === 0 || operationalZone.operationStatus === 0;
+  const isWholeHeaterOff = !isActive || operationalZone.operationStatus === 0;
 
   // What is currently being heated (so if both water tank and heater are on, what is currently being provided with heat)
   const isHeatingOn = direction === 1;
@@ -37,7 +39,7 @@ export function parsePanasonicDetails(details: any, characteristic: typeof Chara
     return characteristic.CurrentHeatingCoolingState.OFF;
   })();
   const targetHeatingCoolingState = (() => {
-    if(details.operationStatus === 0 || operationalZone.operationStatus === 0) {
+    if(isWholeHeaterOff) {
       return characteristic.TargetHeatingCoolingState.OFF;
     }
     switch (operationMode) {
@@ -51,12 +53,13 @@ export function parsePanasonicDetails(details: any, characteristic: typeof Chara
     }
     return characteristic.TargetHeatingCoolingState.OFF;
   })();
-  const ecoModeIsActive = details.specialStatus.find(s => s.specialMode === 1).operationStatus === 1;
-  const comfortModeIsActive = details.specialStatus.find(s => s.specialMode === 2).operationStatus === 1;
+  const ecoModeIsActive = details.specialStatus === PanasonicSpecialStatus.Eco;
+  const comfortModeIsActive = details.specialStatus === PanasonicSpecialStatus.Comfort;
   const outdoorTemperatureNow = details.outdoorNow;
-  const tankTemperatureNow = details.tankStatus[0].temparatureNow;
-  const tankTemperatureSet = details.tankStatus[0].heatSet;
-  const tankIsActive = details.tankStatus[0].operationStatus === 1;
+  // Without a tank these are undefined, but then there is no accessory to show them either
+  const tankTemperatureSet = details.tankStatus?.heatSet as number;
+  const tankTemperatureNow = details.tankStatus?.temperatureNow ?? tankTemperatureSet;
+  const tankIsActive = details.tankStatus?.operationStatus === 1;
   const tankHeatingCoolingState = (() => {
     if (!isTankOn || !isActive || !tankIsActive) {
       return characteristic.CurrentHeatingCoolingState.OFF;
@@ -82,23 +85,6 @@ export function parsePanasonicDetails(details: any, characteristic: typeof Chara
     return 'heat';
   })();
 
-  let targetTempSet = operationalZone[`${tempType}Set`];
-  if(ecoModeIsActive) {
-    if(tempType === 'heat') {
-      targetTempSet = operationalZone['ecoHeat'];
-    }
-    if(tempType === 'cool') {
-      targetTempSet = operationalZone['ecoCool'];
-    }
-  }
-  if(comfortModeIsActive) {
-    if(tempType === 'heat') {
-      targetTempSet = operationalZone['comfortHeat'];
-    }
-    if(tempType === 'cool') {
-      targetTempSet = operationalZone['comfortCool'];
-    }
-  }
   return {
     temperatureNow,
     heatingCoolingState,
@@ -111,11 +97,12 @@ export function parsePanasonicDetails(details: any, characteristic: typeof Chara
     isActive,
     ecoModeIsActive,
     comfortModeIsActive,
-    tankTemperatureMax: details.tankStatus[0].heatMax,
-    tankTemperatureMin: details.tankStatus[0].heatMin,
-    targetTempSet: targetTempSet,
-    targetTempMin: operationalZone[`${tempType}Min`],
-    targetTempMax: operationalZone[`${tempType}Max`],
+    tankTemperatureMax: details.tankStatus?.heatMax as number,
+    tankTemperatureMin: details.tankStatus?.heatMin as number,
+    // Already includes the offset of the eco or comfort mode
+    targetTempSet: operationalZone[`${tempType}Set`] as number,
+    targetTempMin: operationalZone[`${tempType}Min`] as number,
+    targetTempMax: operationalZone[`${tempType}Max`] as number,
     tempType,
   };
 }

@@ -1,13 +1,9 @@
 // eco mode
 export const example3 = {
   deiceStatus: 0,
-  operationStatus: 1,
   modelSeriesSelection: 2,
   multiOdConnection: 0,
-  specialStatus: [
-    { specialMode: 1, operationStatus: 1 },
-    { specialMode: 2, operationStatus: 0 },
-  ],
+  specialStatus: 1,
   waterPressure: '0.00',
   cnCntErrorStatus: 0,
   zoneStatus: [
@@ -17,7 +13,7 @@ export const example3 = {
       coolMin: -5,
       heatMin: -5,
       comfortCool: -5,
-      temparatureNow: 20,
+      temperatureNow: 20,
       coolSet: -1,
       zoneId: 1,
       comfortHeat: 5,
@@ -32,7 +28,7 @@ export const example3 = {
       coolMin: null,
       heatMin: null,
       comfortCool: 0,
-      temparatureNow: null,
+      temperatureNow: null,
       coolSet: 0,
       zoneId: 2,
       comfortHeat: 0,
@@ -49,15 +45,13 @@ export const example3 = {
   electricAnode: null,
   deviceGuid: '',
   bivalent: 0,
-  tankStatus: [
-    {
-      operationStatus: 1,
-      temparatureNow: 50,
-      heatMax: 65,
-      heatMin: 40,
-      heatSet: 52,
-    },
-  ],
+  tankStatus: {
+    operationStatus: 1,
+    temperatureNow: 50,
+    heatMax: 65,
+    heatMin: 40,
+    heatSet: 52,
+  },
   informationMessage: 1,
   pumpDuty: 0,
   quietMode: 0,
