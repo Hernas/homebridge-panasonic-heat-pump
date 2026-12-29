@@ -39,9 +39,9 @@
       },
       "refreshTime": {
         "title": "Refresh time (seconds)",
-        "description": "Panasonic may block clients that send too many requests, so avoid low values.",
+        "description": "How often the status is loaded from the heat pump. The minimum is 60 seconds, lower values can overload its network adapter or get you blocked by Panasonic.",
         "type": "integer",
-        "minimum": 5,
+        "minimum": 60,
         "default": 60
       }
     }

@@ -155,6 +155,29 @@ describe('PanasonicApi', () => {
     await expect(api.loadDeviceDetails('pump')).resolves.toEqual(status);
   });
 
+  it('warns once when the heat pump stops answering, and says when it is back', async () => {
+    const log = { debug: jest.fn(), info: jest.fn(), warn: jest.fn() };
+    api = new PanasonicApi('me@example.com', 'secret', log as any);
+    const offline = ({ data }) => data.apiName.endsWith('deviceDirect=1') ? { status: 500 } : undefined;
+    const back = () => log.info.mock.calls.filter(([message]) => message === 'The heat pump is answering again').length;
+
+    overrides[TRANSFER] = offline;
+    await api.loadDeviceDetails('pump');
+    await api.loadDeviceDetails('pump');
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.warn.mock.calls[0][0]).toContain('Could not get the live status');
+    expect(back()).toBe(0);
+
+    delete overrides[TRANSFER];
+    await api.loadDeviceDetails('pump');
+    await api.loadDeviceDetails('pump');
+    expect(back()).toBe(1);
+
+    overrides[TRANSFER] = offline;
+    await api.loadDeviceDetails('pump');
+    expect(log.warn).toHaveBeenCalledTimes(2);
+  });
+
   it('explains that new terms have to be accepted', async () => {
     overrides[TRANSFER] = () => ({ status: 200, data: { code: 4103, message: 'agreement' } });
     await expect(api.loadDeviceDetails('pump')).rejects.toThrow('accept them');
