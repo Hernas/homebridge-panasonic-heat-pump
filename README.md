@@ -41,7 +41,7 @@ When Panasonic updates its terms, open the *Comfort Cloud* app with the account 
 }
 ```
 
-The optional `refreshTime` sets how often the status is loaded, in seconds (default: 60). Panasonic may block clients that send too many requests, so avoid low values.
+The optional `refreshTime` sets how often the status is loaded, in seconds (default and minimum: 60). Every refresh asks the heat pump itself, so more frequent requests could overload its network adapter or get you blocked by Panasonic. Lower values from older configs are raised to 60.
 
 ### Sharing Panasonic heatpump with another account
 Panasonic really needs to improve this experience, nonetheless, here it is:

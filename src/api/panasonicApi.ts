@@ -92,6 +92,7 @@ export class PanasonicApi {
   private readonly auth: PanasonicAuth;
   private readonly statuses: Record<string, DeviceStatus> = {};
   private commands: Promise<unknown> = Promise.resolve();
+  private readonly notAnswering = new Set<string>();
   private blocks = 0;
   private blockedUntil = 0;
 
@@ -120,14 +121,24 @@ export class PanasonicApi {
     let data;
     try {
       data = await this.loadStatus(deviceId, true);
+      if (this.notAnswering.delete(deviceId)) {
+        this.log?.info('The heat pump is answering again');
+      }
     } catch (e) {
       // Without an answer from the heat pump itself, use what the cloud knows. That is no help if we are not let in.
       if (!(e instanceof PanasonicError) || e instanceof TokenRejectedError || e instanceof RequestBlockedError
         || e.message === AGREEMENT_MESSAGE) {
         throw e;
       }
-      this.log?.debug(`Could not load the live status, using the cached one: ${e}`);
       data = await this.loadStatus(deviceId, false);
+      const message = `Could not get the live status from the heat pump, using the last one Panasonic has: ${e}`;
+      if (this.notAnswering.has(deviceId)) {
+        this.log?.debug(message);
+      } else {
+        // Only once, not on every refresh
+        this.notAnswering.add(deviceId);
+        this.log?.warn(message);
+      }
     }
     this.statuses[deviceId] = data;
     return data;

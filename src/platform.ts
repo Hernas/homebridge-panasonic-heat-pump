@@ -6,6 +6,9 @@ import { AccessoryType, accessoryTypeClases, DeviceContext, DeviceDetails } from
 import { Accessory } from './accessories/accessory';
 import { parsePanasonicDetails } from './utils/parsePanasonicDetails';
 
+// Every refresh asks the heat pump itself, through its network adapter
+const MIN_REFRESH_TIME = 60;
+
 export class PanasonicHeatPumpHomebridgePlatform implements DynamicPlatformPlugin {
   public readonly Service: typeof Service = this.api.hap.Service;
   public readonly Characteristic: typeof Characteristic = this.api.hap.Characteristic;
@@ -15,6 +18,7 @@ export class PanasonicHeatPumpHomebridgePlatform implements DynamicPlatformPlugi
   public readonly accessories: Accessory<DeviceContext>[] = [];
   public readonly panasonicApi?: PanasonicApi;
 
+  private readonly refreshTime: number;
   private readonly timeoutIds: Record<string, ReturnType<typeof setTimeout>> = {};
   constructor(
     public readonly log: Logger,
@@ -22,6 +26,13 @@ export class PanasonicHeatPumpHomebridgePlatform implements DynamicPlatformPlugi
     public readonly api: API,
   ) {
     this.log.debug('Finished initializing platform:', this.config.platform);
+
+    // Earlier versions saved 5 seconds as the default, so existing configs can contain a value that is too low
+    const refreshTime = Number(this.config.refreshTime) || MIN_REFRESH_TIME;
+    this.refreshTime = Math.max(refreshTime, MIN_REFRESH_TIME);
+    if (refreshTime < MIN_REFRESH_TIME) {
+      this.log.warn(`A refresh time of ${refreshTime} seconds is too low, using ${MIN_REFRESH_TIME} seconds instead`);
+    }
 
     if (this.config.email && this.config.password) {
       this.panasonicApi = new PanasonicApi(this.config.email, this.config.password, this.log);
@@ -135,10 +146,9 @@ export class PanasonicHeatPumpHomebridgePlatform implements DynamicPlatformPlugi
     if(currentTimeout) {
       clearTimeout(currentTimeout);
     }
-    const timeout = (this.config.refreshTime ?? 60) * 1000;
     this.timeoutIds[deviceId] = setTimeout(() => {
       this.updateReadings(deviceId);
-    }, timeout);
+    }, this.refreshTime * 1000);
   }
 
   async updateReadings(deviceId: string): Promise<DeviceDetails | undefined> {
