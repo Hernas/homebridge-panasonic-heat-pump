@@ -1,10 +1,11 @@
 import axios from 'axios';
 import { Logger } from 'homebridge';
 import {
-  DeviceStatus, hasWaterTank, isCoolModeEnabled, isDeviceActive, PanasonicSpecialStatus, PanasonicTargetOperationMode, ZoneStatus,
+  DeviceStatus, getDisplayedZone, getTemperatureDelta, getTempType, hasWaterTank, isCoolModeEnabled, isDeviceActive,
+  PanasonicSpecialStatus, PanasonicTargetOperationMode, ZoneStatus,
 } from './deviceStatus';
 import { PanasonicError, RequestBlockedError, TokenRejectedError } from './errors';
-import { AGREEMENT_MESSAGE, BASE_PATH_ACC, PanasonicAuth, REQUEST_TIMEOUT } from './panasonicAuth';
+import { AGREEMENT_MESSAGE, BASE_PATH_ACC, FRESH_TOKEN_RETRY_DELAYS, PanasonicAuth, REQUEST_TIMEOUT, wait } from './panasonicAuth';
 
 export { PanasonicSpecialStatus, PanasonicTargetOperationMode };
 
@@ -12,16 +13,15 @@ const DEVICE_TYPE_HEAT_PUMP = '2';
 // HomeKit shows a single zone, commands go to this one
 const ZONE_ID = 1;
 
-// Panasonic can reject a token it has only just issued, for a few seconds
 const FRESH_TOKEN_MAX_AGE = 30 * 1000;
-const FRESH_TOKEN_RETRY_DELAYS = [1000, 2000, 4000, 8000];
+
+// Commands contain the state of the other zones and the tank, so they must not be based on an older status than this
+const STATUS_MAX_AGE = 10 * 1000;
+// The heat pump needs a moment to report what a command changed
+const COMMAND_SETTLE_TIME = 10 * 1000;
 
 const BLOCK_BACKOFF_INITIAL = 60 * 1000;
 const BLOCK_BACKOFF_MAX = 30 * 60 * 1000;
-
-export async function wait(time: number) {
-  return new Promise(resolve => setTimeout(resolve, time));
-}
 
 /** Panasonic also reports failures with status 200, so the body has to be checked as well. */
 function checkResponse(status: number, data: any) {
@@ -88,9 +88,17 @@ function setpoints({ heatSet, coolSet }: Pick<ZoneStatus, 'heatSet' | 'coolSet'>
   };
 }
 
+type Setpoints = Pick<ZoneStatus, 'heatSet' | 'coolSet'>;
+
 export class PanasonicApi {
   private readonly auth: PanasonicAuth;
   private readonly statuses: Record<string, DeviceStatus> = {};
+  /** When each status was loaded or changed by a command. */
+  private readonly statusTimes: Record<string, number> = {};
+  private readonly commandTimes: Record<string, number> = {};
+  private readonly commandCounts: Record<string, number> = {};
+  /** Per device and zone: the setpoints without a preset, and what was sent when the preset was turned on. */
+  private readonly presets: Record<string, Record<number, { base: Setpoints; applied: Setpoints }>> = {};
   private commands: Promise<unknown> = Promise.resolve();
   private readonly notAnswering = new Set<string>();
   private blocks = 0;
@@ -117,7 +125,31 @@ export class PanasonicApi {
     };
   }
 
+  /** The last known status, including what the commands since then changed. */
+  getStatus(deviceId: string): DeviceStatus | undefined {
+    return this.statuses[deviceId];
+  }
+
   async loadDeviceDetails(deviceId: string): Promise<DeviceStatus> {
+    if (Date.now() - this.commandTimes[deviceId] < COMMAND_SETTLE_TIME) {
+      return this.statuses[deviceId];
+    }
+    const commandCount = this.commandCounts[deviceId];
+    const status = await this.fetchStatus(deviceId);
+    if (this.commandCounts[deviceId] !== commandCount) {
+      // A command finished meanwhile, so this can be the state from before it
+      return this.statuses[deviceId];
+    }
+    this.store(deviceId, status);
+    return status;
+  }
+
+  private store(deviceId: string, status: DeviceStatus) {
+    this.statuses[deviceId] = status;
+    this.statusTimes[deviceId] = Date.now();
+  }
+
+  private async fetchStatus(deviceId: string): Promise<DeviceStatus> {
     let data;
     try {
       data = await this.loadStatus(deviceId, true);
@@ -140,7 +172,6 @@ export class PanasonicApi {
         this.log?.warn(message);
       }
     }
-    this.statuses[deviceId] = data;
     return data;
   }
 
@@ -156,27 +187,59 @@ export class PanasonicApi {
   }
 
   async setSpecialStatus(deviceId: string, specialStatus: PanasonicSpecialStatus) {
+    let presets: Record<number, { base: Setpoints; applied: Setpoints }> = {};
     await this.command(deviceId, status => {
       const current = status.specialStatus ?? PanasonicSpecialStatus.None;
       if (current === specialStatus) {
         return undefined;
       }
+      presets = {};
       return {
         specialStatus,
-        zoneStatus: status.zoneStatus.map(zone => ({
-          zoneId: zone.zoneId,
-          ...setpoints(applyPreset(zone, current, specialStatus)),
-        })),
+        zoneStatus: status.zoneStatus.map(zone => {
+          const base = this.withoutPreset(deviceId, zone, current);
+          const applied = applyPreset({ ...zone, ...base }, PanasonicSpecialStatus.None, specialStatus);
+          presets[zone.zoneId] = { base, applied };
+          return { zoneId: zone.zoneId, ...setpoints(applied) };
+        }),
       };
+    }, () => {
+      this.presets[deviceId] = presets;
     });
+  }
+
+  /**
+   * A setpoint can be cut off at the minimum or maximum when a preset is turned on, and then the offset alone does not
+   * lead back to the original. So use the remembered one, unless somebody changed the setpoint in the meantime.
+   */
+  private withoutPreset(deviceId: string, zone: ZoneStatus, preset: PanasonicSpecialStatus): Setpoints {
+    const base = applyPreset(zone, preset, PanasonicSpecialStatus.None);
+    const remembered = this.presets[deviceId]?.[zone.zoneId];
+    if (preset === PanasonicSpecialStatus.None || !remembered) {
+      return base;
+    }
+    return {
+      heatSet: zone.heatSet === remembered.applied.heatSet ? remembered.base.heatSet : base.heatSet,
+      coolSet: zone.coolSet === remembered.applied.coolSet ? remembered.base.coolSet : base.coolSet,
+    };
   }
 
   async setTankTargetHeat(deviceId: string, temperature: number) {
     await this.command(deviceId, () => ({ tankStatus: { heatSet: temperature } }));
   }
 
-  async setZoneTemp(deviceId: string, temperature: number, type: 'cool' | 'heat') {
-    await this.command(deviceId, () => ({ zoneStatus: [{ zoneId: ZONE_ID, [`${type}Set`]: temperature }] }));
+  /**
+   * Takes the temperature as shown in HomeKit. Whether it is for heating or cooling, and whether it is an offset, is
+   * only decided when the command runs: another one before it can have changed the mode.
+   */
+  async setTargetTemp(deviceId: string, temperature: number) {
+    await this.command(deviceId, status => {
+      const type = getTempType(status);
+      const zone = getDisplayedZone(status);
+      const min = zone[`${type}Min`];
+      const value = shift(temperature, -getTemperatureDelta(min), min, zone[`${type}Max`]);
+      return { zoneStatus: [{ zoneId: ZONE_ID, [`${type}Set`]: value }] };
+    });
   }
 
   async setOperationMode(deviceId: string, mode: PanasonicTargetOperationMode) {
@@ -221,28 +284,42 @@ export class PanasonicApi {
 
   /**
    * Commands contain the state of the other zones and the tank, so they run one at a time, each based on the state the
-   * previous one left behind.
+   * previous one left behind. Without a recent one the status is loaded first, to not undo changes made elsewhere.
    */
-  private command(deviceId: string, build: (status: DeviceStatus) => Record<string, any> | undefined): Promise<void> {
+  private command(
+    deviceId: string, build: (status: DeviceStatus) => Record<string, any> | undefined, onSent?: () => void,
+  ): Promise<void> {
     const run = async () => {
-      const body = build(this.statuses[deviceId] ?? await this.loadDeviceDetails(deviceId));
+      if (!(Date.now() - this.statusTimes[deviceId] < STATUS_MAX_AGE)) {
+        this.store(deviceId, await this.fetchStatus(deviceId));
+      }
+      const status = this.statuses[deviceId];
+      const body = build(status);
       if (!body) {
         return;
       }
-      await this.request('POST', '/remote/v1/app/common/transfer', {
-        apiName: '/remote/v1/api/devices',
-        requestMethod: 'POST',
-        bodyParam: { gwid: deviceId, ...body },
-      });
-      this.remember(deviceId, body);
+      try {
+        await this.request('POST', '/remote/v1/app/common/transfer', {
+          apiName: '/remote/v1/api/devices',
+          requestMethod: 'POST',
+          bodyParam: { gwid: deviceId, ...body },
+        });
+      } catch (e) {
+        // It may have arrived anyway, so ask before the next command
+        delete this.statusTimes[deviceId];
+        throw e;
+      }
+      this.remember(deviceId, status, body);
+      this.commandTimes[deviceId] = Date.now();
+      this.commandCounts[deviceId] = (this.commandCounts[deviceId] ?? 0) + 1;
+      onSent?.();
     };
     const result = this.commands.then(run);
     this.commands = result.catch(() => undefined);
     return result;
   }
 
-  private remember(deviceId: string, body: Record<string, any>) {
-    const status = this.statuses[deviceId];
+  private remember(deviceId: string, status: DeviceStatus, body: Record<string, any>) {
     const updated: DeviceStatus = {
       ...status,
       zoneStatus: status.zoneStatus.map(zone => ({
@@ -263,7 +340,7 @@ export class PanasonicApi {
     if (typeof status.operationStatus === 'number') {
       updated.operationStatus = isDeviceActive({ ...updated, operationStatus: undefined }) ? 1 : 0;
     }
-    this.statuses[deviceId] = updated;
+    this.store(deviceId, updated);
   }
 
   /** Send a request, dealing with an expired token and with Panasonic blocking us. */
@@ -297,6 +374,10 @@ export class PanasonicApi {
         if (!(e instanceof TokenRejectedError)) {
           // axios errors carry the request including the token, so only pass on the message
           throw e instanceof PanasonicError ? e : new PanasonicError((e as Error).message);
+        }
+        if (token !== this.auth.token) {
+          // Another request has already replaced the rejected token
+          continue;
         }
         if (this.auth.tokenAge < FRESH_TOKEN_MAX_AGE) {
           const delay = e.httpStatus === 403 ? undefined : delays.shift();

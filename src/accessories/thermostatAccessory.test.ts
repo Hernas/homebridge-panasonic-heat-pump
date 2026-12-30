@@ -7,7 +7,7 @@ const { TargetHeatingCoolingState, TargetTemperature } = Characteristic;
 
 describe('ThermostatAccessory', () => {
   const setup = (zone = {}) => {
-    const api = { setZoneTemp: jest.fn(), setTankStatus: jest.fn() };
+    const api = { setTargetTemp: jest.fn(), setTankStatus: jest.fn(), setOperationMode: jest.fn(), getStatus: jest.fn() };
     const log = { debug: jest.fn(), error: jest.fn() };
     const accessory: any = new Accessory('House', uuid.generate('pump'));
     accessory.context = { device: { uniqueId: 'pump', isCoolModeEnabled: true, hasWaterTank: true } };
@@ -25,7 +25,7 @@ describe('ThermostatAccessory', () => {
     expect(target.value).toBe(20);
     await target.handleSetRequest(21);
     await target.handleSetRequest(15);
-    expect(api.setZoneTemp.mock.calls).toEqual([['pump', 1, 'heat'], ['pump', -5, 'heat']]);
+    expect(api.setTargetTemp.mock.calls).toEqual([['pump', 21], ['pump', 15]]);
   });
 
   it('leaves real temperatures alone', async () => {
@@ -34,7 +34,28 @@ describe('ThermostatAccessory', () => {
     expect(target.props).toMatchObject({ minValue: 10, maxValue: 30 });
     expect(target.value).toBe(22);
     await target.handleSetRequest(23);
-    expect(api.setZoneTemp).toHaveBeenCalledWith('pump', 23, 'heat');
+    expect(api.setTargetTemp).toHaveBeenCalledWith('pump', 23);
+  });
+
+  it('does not keep HomeKit waiting, and shows the state after the last command', async () => {
+    const { api, log, get } = setup();
+    const mode = get('Water', TargetHeatingCoolingState);
+    const target = get('Floor Heating', TargetTemperature);
+    let finishTank: () => void = () => undefined;
+    let failTemp: (e: Error) => void = () => undefined;
+    api.setTankStatus.mockReturnValue(new Promise<void>(resolve => finishTank = resolve));
+    api.setTargetTemp.mockReturnValue(new Promise<void>((_, reject) => failTemp = reject));
+    api.getStatus.mockReturnValue({ ...example1, tankStatus: { ...example1.tankStatus, operationStatus: 0 } });
+    await mode.handleSetRequest(TargetHeatingCoolingState.OFF);
+    await target.handleSetRequest(24);
+    finishTank();
+    await new Promise(setImmediate);
+    expect(target.value).toBe(24);
+    failTemp(new Error('nope'));
+    await new Promise(setImmediate);
+    expect(log.error.mock.calls).toEqual([[expect.stringContaining('nope')]]);
+    expect(mode.value).toBe(TargetHeatingCoolingState.OFF);
+    expect(target.value).toBe(15);
   });
 
   it('offers only off and heat for the tank', async () => {

@@ -46,7 +46,7 @@ describe('PanasonicApi', () => {
       data: { groupList: [{ deviceList: [{ deviceType: '1', deviceGuid: 'ac' }] },
         { deviceIdList: [{ deviceType: '2', deviceGuid: 'pump', deviceName: 'House' }] }] },
     }),
-    [TRANSFER]: ({ data }) => ({ status: 200, data: data.requestMethod === 'GET' ? { status } : {} }),
+    [TRANSFER]: ({ data }) => ({ status: 200, data: data.requestMethod === 'GET' ? { status: JSON.parse(JSON.stringify(status)) } : {} }),
   };
 
   beforeEach(() => {
@@ -59,7 +59,7 @@ describe('PanasonicApi', () => {
       const { origin, pathname } = new URL(config.url);
       const key = `${config.method} ${origin}${pathname}`;
       requests.push({ key, config });
-      return { headers: {}, ...(overrides[key]?.(config) ?? defaults[key](config)) };
+      return { headers: {}, ...(await overrides[key]?.(config) ?? defaults[key](config)) };
     });
     (axios.get as jest.Mock).mockImplementation(async (url) => {
       if (url.includes('play.google.com')) {
@@ -211,12 +211,108 @@ describe('PanasonicApi', () => {
   });
 
   it('sets temperatures', async () => {
-    await api.setZoneTemp('pump', -2, 'heat');
+    await api.setTargetTemp('pump', 18);
     await api.setTankTargetHeat('pump', 48);
     expect(commands()).toEqual([
       { gwid: 'pump', zoneStatus: [{ zoneId: 1, heatSet: -2 }] },
       { gwid: 'pump', tankStatus: { heatSet: 48 } },
     ]);
+  });
+
+  it('does not undo changes made elsewhere', async () => {
+    await api.loadDeviceDetails('pump');
+    status.tankStatus.operationStatus = 0;
+    status.zoneStatus[0].heatSet = 3;
+    now += 30 * 1000;
+    await api.setOperationMode('pump', PanasonicTargetOperationMode.Heating);
+    expect(commands()[0]).toMatchObject({ tankStatus: { operationStatus: 0 }, zoneStatus: [{ heatSet: 3 }, {}] });
+  });
+
+  it('does not let a slow refresh overwrite a command', async () => {
+    await api.loadDeviceDetails('pump');
+    const before = JSON.parse(JSON.stringify(status));
+    let answer: (reply: Reply) => void = () => undefined;
+    overrides[TRANSFER] = () => new Promise<Reply>(resolve => answer = resolve) as never;
+    const refresh = api.loadDeviceDetails('pump');
+    await new Promise(setImmediate);
+    delete overrides[TRANSFER];
+    await api.setTankStatus('pump', false);
+    answer({ status: 200, data: { status: before } });
+    await expect(refresh).resolves.toMatchObject({ tankStatus: { operationStatus: 0 } });
+    await api.setOperationMode('pump', PanasonicTargetOperationMode.Off);
+    expect(commands()[1]).toMatchObject({ operationStatus: 0, tankStatus: { operationStatus: 0 } });
+  });
+
+  it('does not trust the heat pump right after a command', async () => {
+    await api.setTankStatus('pump', false);
+    await expect(api.loadDeviceDetails('pump')).resolves.toMatchObject({ tankStatus: { operationStatus: 0 } });
+    now += 11 * 1000;
+    await expect(api.loadDeviceDetails('pump')).resolves.toMatchObject({ tankStatus: { operationStatus: 1 } });
+  });
+
+  it('uses the setpoint of the mode selected just before', async () => {
+    Object.assign(status.zoneStatus[0], { heatMin: -5, heatMax: 5, coolSet: 20, coolMin: 5, coolMax: 30 });
+    await Promise.all([
+      api.setOperationMode('pump', PanasonicTargetOperationMode.Cooling),
+      api.setTargetTemp('pump', 22),
+    ]);
+    expect(commands()[1]).toEqual({ gwid: 'pump', zoneStatus: [{ zoneId: 1, coolSet: 22 }] });
+  });
+
+  it('returns to the original setpoint after a preset hit the limit', async () => {
+    status.zoneStatus = [{ zoneId: 1, operationStatus: 1, temperatureNow: 21, heatSet: 3, heatMin: -5, heatMax: 5,
+      ecoHeat: -5, comfortHeat: 5 }];
+    await api.setSpecialStatus('pump', PanasonicSpecialStatus.Comfort);
+    await api.setSpecialStatus('pump', PanasonicSpecialStatus.Eco);
+    await api.setSpecialStatus('pump', PanasonicSpecialStatus.None);
+    expect(commands().map(({ zoneStatus }) => zoneStatus[0].heatSet)).toEqual([5, -2, 3]);
+    // A setpoint changed while the preset is on counts
+    await api.setSpecialStatus('pump', PanasonicSpecialStatus.Comfort);
+    await api.setTargetTemp('pump', 24);
+    await api.setSpecialStatus('pump', PanasonicSpecialStatus.None);
+    expect(commands().slice(-1)[0].zoneStatus[0].heatSet).toBe(-1);
+  });
+
+  it('is not blocked when another request already replaced the token', async () => {
+    await api.loadDeviceDetails('pump');
+    now += 60 * 1000;
+    const rejected = sent(TRANSFER)[0].headers['x-user-authorization-v2'];
+    let rejectSecond: (reply: Reply) => void = () => undefined;
+    let count = 0;
+    overrides[TRANSFER] = ({ headers }) => {
+      if (headers['x-user-authorization-v2'] !== rejected) {
+        return undefined;
+      }
+      return ++count === 1 ? { status: 403 } : new Promise<Reply>(resolve => rejectSecond = resolve) as never;
+    };
+    const first = api.loadDeviceDetails('pump');
+    const second = api.loadDeviceDetails('pump');
+    await first;
+    expect(count).toBe(2);
+    rejectSecond({ status: 403 });
+    await expect(second).resolves.toEqual(status);
+  });
+
+  it('recovers soon after a network outage', async () => {
+    overrides[`GET ${AUTH}/authorize`] = () => {
+      throw new Error('ENOTFOUND');
+    };
+    for (let i = 0; i < 6; i++) {
+      await expect(api.loadDevice()).rejects.toThrow('Could not reach Panasonic: ENOTFOUND');
+      now += 31 * 1000;
+    }
+    overrides = {};
+    await expect(api.loadDevice()).resolves.toMatchObject({ deviceId: 'pump' });
+  });
+
+  it('retries when a new token is not accepted yet', async () => {
+    jest.spyOn(global, 'setTimeout').mockImplementation((callback => setImmediate(callback)) as never);
+    let rejections = 2;
+    overrides[`POST ${ACC}/auth/v2/login`] = ({ headers }) =>
+      headers['x-user-authorization-v2'] !== 'Bearer version-check' && rejections-- > 0
+        ? { status: 401, data: { code: 4100, message: 'Token expires' } } : undefined;
+    await expect(api.loadDevice()).resolves.toMatchObject({ deviceId: 'pump' });
+    expect(logins()).toBe(1);
   });
 
   it('moves the setpoints along with the preset', async () => {
