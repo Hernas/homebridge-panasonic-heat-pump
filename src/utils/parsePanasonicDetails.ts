@@ -1,10 +1,10 @@
 import { Characteristic } from 'homebridge';
-import { DeviceStatus, isDeviceActive, PanasonicSpecialStatus } from '../api/deviceStatus';
+import { DeviceStatus, getDisplayedZone, getTempType, isDeviceActive, PanasonicSpecialStatus } from '../api/deviceStatus';
 import { DeviceDetails } from '../types';
 
 export function parsePanasonicDetails(details: DeviceStatus, characteristic: typeof Characteristic): DeviceDetails {
 
-  const operationalZone = details.zoneStatus.find(z => typeof z.temperatureNow === 'number') ?? details.zoneStatus[0];
+  const operationalZone = getDisplayedZone(details);
   const temperatureNow = operationalZone.temperatureNow as number;
 
   const isActive = isDeviceActive(details);
@@ -74,16 +74,7 @@ export function parsePanasonicDetails(details: DeviceStatus, characteristic: typ
   })();
 
 
-  const tempType: 'heat' | 'cool' = (() => {
-    if(operationMode === 1 || operationMode === 3) {
-
-      return 'heat';
-    }
-    if(operationMode === 2 || operationMode === 4) {
-      return 'cool';
-    }
-    return 'heat';
-  })();
+  const tempType = getTempType(details);
 
   return {
     temperatureNow,

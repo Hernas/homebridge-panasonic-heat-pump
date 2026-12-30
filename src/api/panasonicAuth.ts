@@ -33,12 +33,21 @@ const CODE_AGREEMENT = 4103;
 export const AGREEMENT_MESSAGE = 'Panasonic changed its terms or privacy policy: '
   + 'open the Panasonic Comfort Cloud app with this account and accept them';
 
+// Panasonic can reject a token it has only just issued, for a few seconds
+export const FRESH_TOKEN_RETRY_DELAYS = [1000, 2000, 4000, 8000];
+
+// Without a network nobody rejected us, so there is no reason to wait long
+const NETWORK_ERROR_BACKOFF = 30 * 1000;
 const LOGIN_BACKOFF_INITIAL = 60 * 1000;
 const LOGIN_BACKOFF_MAX = 30 * 60 * 1000;
 // Renew the token a bit before it really expires
 const EXPIRY_MARGIN = 60 * 1000;
 
 class RefreshTokenRejectedError extends PanasonicError {}
+
+export async function wait(time: number) {
+  return new Promise(resolve => setTimeout(resolve, time));
+}
 
 function pad(value: number) {
   return String(value).padStart(2, '0');
@@ -155,12 +164,19 @@ export class PanasonicAuth {
     try {
       await this.doLogin();
     } catch (e) {
-      const backoff = Math.min(LOGIN_BACKOFF_INITIAL * 2 ** this.failures, LOGIN_BACKOFF_MAX);
-      this.failures++;
+      // Every answer from Panasonic that stops the login is a PanasonicError, anything else is a network problem
+      const isRejected = e instanceof PanasonicError;
+      const backoff = isRejected
+        ? Math.min(LOGIN_BACKOFF_INITIAL * 2 ** this.failures, LOGIN_BACKOFF_MAX)
+        : NETWORK_ERROR_BACKOFF;
+      if (isRejected) {
+        this.failures++;
+      }
       this.retryAt = Date.now() + backoff;
-      this.failure = e as Error;
-      this.log?.warn(`Login to Panasonic failed, not trying again for ${Math.round(backoff / 60000)} minute(s)`);
-      throw e;
+      // Network errors carry the request including the password, so only keep the message
+      this.failure = isRejected ? e as Error : new PanasonicError(`Could not reach Panasonic: ${(e as Error).message}`);
+      this.log?.warn(`Login to Panasonic failed, not trying again for ${backoff / 1000} seconds`);
+      throw this.failure;
     }
     this.failures = 0;
     this.failure = undefined;
@@ -323,6 +339,13 @@ export class PanasonicAuth {
       this.appVersion = undefined;
       this.appVersion = await this.findAppVersion();
       response = await this.accLogin(accessToken, this.appVersion);
+    }
+    for (const delay of FRESH_TOKEN_RETRY_DELAYS) {
+      if (response.status !== 401 || String(response.data?.code) === String(CODE_AGREEMENT)) {
+        break;
+      }
+      await wait(delay);
+      response = await this.accLogin(accessToken, this.appVersion!);
     }
     if (String(response.data?.code) === String(CODE_AGREEMENT)) {
       throw new PanasonicError(AGREEMENT_MESSAGE);

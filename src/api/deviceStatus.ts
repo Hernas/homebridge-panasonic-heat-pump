@@ -55,6 +55,27 @@ export interface DeviceStatus {
   zoneStatus: ZoneStatus[];
 }
 
+// Shown in HomeKit for a heating curve offset of 0
+const CURVE_OFFSET_CENTER = 20;
+
+/**
+ * With a heating curve the target is an offset (-5 to +5) instead of a temperature. HomeKit does not support negative
+ * values, so show it around a typical room temperature: 20 is no offset, 21 is +1.
+ */
+export function getTemperatureDelta(targetTempMin: MaybeNumber): number {
+  return typeof targetTempMin === 'number' && targetTempMin < 0 ? CURVE_OFFSET_CENTER : 0;
+}
+
+/** The zone whose temperatures are shown in HomeKit. */
+export function getDisplayedZone(status: DeviceStatus): ZoneStatus {
+  return status.zoneStatus.find(zone => typeof zone.temperatureNow === 'number') ?? status.zoneStatus[0];
+}
+
+/** Which of the setpoints is in use. */
+export function getTempType({ operationMode }: Pick<DeviceStatus, 'operationMode'>): 'heat' | 'cool' {
+  return operationMode === 2 || operationMode === 4 ? 'cool' : 'heat';
+}
+
 /** The device as a whole is on while any zone or the tank is on. */
 export function isDeviceActive(status: DeviceStatus): boolean {
   if (status.operationStatus !== undefined && status.operationStatus !== null) {
