@@ -7,15 +7,17 @@ jobs:
     runs-on: ubuntu-latest
 
     strategy:
+      # one failing version should not hide the results of the others
+      fail-fast: false
       matrix:
         # the Node.js versions to build on
-        node-version: [12.x, 13.x, 14.x, 15.x, 16.x]
+        node-version: [18.x, 20.x, 22.x, 24.x]
 
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
 
       - name: Use Node.js ${{ matrix.node-version }} 
-        uses: actions/setup-node@v2
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
 
@@ -29,3 +31,6 @@ jobs:
         run: npm run build
         env:
           CI: true
+
+      - name: Run the tests
+        run: npm test
